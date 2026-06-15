@@ -9,6 +9,7 @@ import GithubForm from './github-form';
 import GoogleForm from './google-form';
 import GoogleScholarForm from './google-scholar-form';
 import PubMedForm from './pubmed-form';
+import BGPTForm from './bgpt-form';
 import RetrievalForm from './retrieval-form';
 import SearXNGForm from './searxng-form';
 import TavilyForm from './tavily-form';
@@ -22,6 +23,7 @@ export const ToolFormConfigMap = {
   [Operator.DuckDuckGo]: DuckDuckGoForm,
   [Operator.Wikipedia]: WikipediaForm,
   [Operator.PubMed]: PubMedForm,
+  [Operator.BGPT]: BGPTForm,
   [Operator.ArXiv]: ArXivForm,
   [Operator.Google]: GoogleForm,
   [Operator.Bing]: BingForm,
