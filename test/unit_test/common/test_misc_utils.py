@@ -499,6 +499,7 @@ class TestConvertBytes:
         assert "PB" in convert_bytes(huge_value)
 
 
+@pytest.mark.p2
 class TestOnce:
     """Test cases for the once() run-exactly-once decorator."""
 
