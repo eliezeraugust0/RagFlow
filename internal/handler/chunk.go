@@ -18,8 +18,8 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
-	"strings"
 	"ragflow/internal/common"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -34,6 +34,7 @@ type chunkService interface {
 	List(req *service.ListChunksRequest, userID string) (*service.ListChunksResponse, error)
 	UpdateChunk(req *service.UpdateChunkRequest, userID string) error
 	RemoveChunks(req *service.RemoveChunksRequest, userID string) (int64, error)
+	StopParsing(userID, datasetID string, req service.StopParsingRequest) (*service.StopParsingResponse, common.ErrorCode, error)
 }
 
 // ChunkHandler chunk handler
@@ -99,7 +100,7 @@ func (h *ChunkHandler) RetrievalTest(c *gin.Context) {
 	// an empty result for blank questions rather than an error.
 	if strings.TrimSpace(req.Question) == "" {
 		c.JSON(http.StatusOK, gin.H{
-			"code":    int(common.CodeSuccess),
+			"code": int(common.CodeSuccess),
 			"data": &service.RetrievalTestResponse{
 				Chunks:  []map[string]interface{}{},
 				DocAggs: []map[string]interface{}{},
@@ -200,6 +201,61 @@ func (h *ChunkHandler) Get(c *gin.Context) {
 		"code":    0,
 		"data":    resp.Chunk,
 		"message": "success",
+	})
+}
+
+func (h *ChunkHandler) StopParsing(c *gin.Context) {
+	user, errorCode, errorMessage := GetUser(c)
+	if errorCode != common.CodeSuccess {
+		jsonError(c, errorCode, errorMessage)
+		return
+	}
+
+	datasetID := c.Param("dataset_id")
+	if datasetID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "dataset_id is required",
+		})
+		return
+	}
+
+	var req service.StopParsingRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	resp, code, err := h.chunkService.StopParsing(user.ID, datasetID, req)
+	if err != nil {
+		var data interface{}
+		if resp != nil {
+			data = resp.Data
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"code":    code,
+			"data":    data,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	message := "success"
+	var data interface{}
+	if resp != nil {
+		if resp.Message != "" {
+			message = resp.Message
+		}
+		data = resp.Data
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code":    common.CodeSuccess,
+		"data":    data,
+		"message": message,
 	})
 }
 
