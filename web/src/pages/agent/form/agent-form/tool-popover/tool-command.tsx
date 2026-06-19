@@ -30,6 +30,7 @@ const Menus = [
       Operator.SearXNG,
       Operator.YahooFinance,
       Operator.PubMed,
+      Operator.BGPT,
       Operator.GoogleScholar,
       Operator.ArXiv,
       Operator.WenCai,
