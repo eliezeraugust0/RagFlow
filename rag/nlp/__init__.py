@@ -1201,7 +1201,8 @@ def naive_merge_with_images(texts, images, chunk_token_num=128, delimiter="\n。
 def docx_question_level(p, bull=-1):
     txt = re.sub(r"\u3000", " ", p.text).strip()
     if hasattr(p.style, 'name') and p.style.name and p.style.name.startswith('Heading'):
-        return int(p.style.name.split(' ')[-1]), txt
+        heading_match = re.match(r"^Heading\s*(\d+)$", p.style.name.strip())
+        return int(heading_match.group(1)) if heading_match else 1, txt
     else:
         if bull < 0:
             return 0, txt
