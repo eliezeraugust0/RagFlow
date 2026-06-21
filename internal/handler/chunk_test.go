@@ -42,6 +42,9 @@ func (m *mockChunkSvc) UpdateChunk(*service.UpdateChunkRequest, string) error {
 func (m *mockChunkSvc) RemoveChunks(*service.RemoveChunksRequest, string) (int64, error) {
 	panic("not implemented")
 }
+func (m *mockChunkSvc) StopParsing(string, string, service.StopParsingRequest) (*service.StopParsingResponse, common.ErrorCode, error) {
+	panic("not implemented")
+}
 
 func setupChunkRetrievalTest(userID string) (*gin.Engine, *mockChunkSvc) {
 	mock := &mockChunkSvc{}
