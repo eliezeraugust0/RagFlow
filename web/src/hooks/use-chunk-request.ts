@@ -26,6 +26,37 @@ export interface IChunkListResult {
   dataUpdatedAt?: number; // Timestamp when data was last updated - useful for cache busting
 }
 
+export interface IDocumentStructureGraphEntity {
+  aliases?: string[];
+  mention_count?: number;
+  name: string;
+  type?: string;
+  discription?: string;
+  description?: string;
+}
+
+export interface IDocumentStructureGraphRelation {
+  from: string;
+  to: string;
+  type?: string;
+}
+
+export interface IDocumentStructureTemplate {
+  template_id: string;
+  template_name: string;
+  kind: string;
+  entities: IDocumentStructureGraphEntity[];
+  relations: IDocumentStructureGraphRelation[];
+}
+
+export interface IDocumentStructureGraph {
+  templates: IDocumentStructureTemplate[];
+}
+
+const EMPTY_DOCUMENT_STRUCTURE_GRAPH: IDocumentStructureGraph = {
+  templates: [],
+};
+
 export const useSelectChunkList = () => {
   const queryClient = useQueryClient();
   const data = queryClient.getQueriesData<{
@@ -118,6 +149,72 @@ export const useFetchChunk = (
   });
 
   return data;
+};
+
+export const useFetchDocumentStructureGraph = (enabled: boolean) => {
+  const { knowledgeId, documentId } = useGetKnowledgeSearchParams();
+  const { data, isFetching: loading } = useQuery<IDocumentStructureGraph>({
+    queryKey: ['fetchDocumentStructureGraph', knowledgeId, documentId],
+    enabled: enabled && !!knowledgeId && !!documentId,
+    initialData: EMPTY_DOCUMENT_STRUCTURE_GRAPH,
+    gcTime: 0,
+    queryFn: async () => {
+      const { data } = await kbService.getDocumentStructureGraph({
+        kb_id: knowledgeId,
+        doc_id: documentId,
+      });
+      const payload = data?.data as
+        | Partial<IDocumentStructureGraph>
+        | undefined;
+      // Backend may still be on the legacy shape during a rolling
+      // upgrade; coerce ``{entities, relations}`` into a single-element
+      // ``templates`` list so the UI doesn't care.
+      if (payload && Array.isArray((payload as any).entities)) {
+        return {
+          templates: [
+            {
+              template_id: 'legacy',
+              template_name: 'Legacy',
+              kind: '',
+              entities: (payload as any).entities ?? [],
+              relations: (payload as any).relations ?? [],
+            },
+          ],
+        };
+      }
+      return {
+        templates: Array.isArray(payload?.templates) ? payload.templates : [],
+      };
+    },
+  });
+
+  return { data: data ?? EMPTY_DOCUMENT_STRUCTURE_GRAPH, loading };
+};
+
+export const useDeleteDocumentStructureGraph = () => {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const { knowledgeId, documentId } = useGetKnowledgeSearchParams();
+
+  const { isPending: loading, mutateAsync } = useMutation({
+    mutationKey: ['deleteDocumentStructureGraph', knowledgeId, documentId],
+    mutationFn: async (params: { template_id: string }) => {
+      const { data } = await kbService.deleteDocumentStructureGraph({
+        kb_id: knowledgeId,
+        doc_id: documentId,
+        template_id: params.template_id,
+      });
+      if (data.code === 0) {
+        message.success(t('message.deleted'));
+        queryClient.invalidateQueries({
+          queryKey: ['fetchDocumentStructureGraph', knowledgeId, documentId],
+        });
+      }
+      return data?.code;
+    },
+  });
+
+  return { deleteStructureGraph: mutateAsync, loading };
 };
 
 export const useFetchNextChunkList = (

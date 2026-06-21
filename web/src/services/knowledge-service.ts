@@ -157,6 +157,24 @@ const chunkService = {
 
     return response;
   },
+  getDocumentStructureGraph: async (params: Record<string, any>) => {
+    const datasetId = getDatasetId(params);
+    const documentId = getDocumentId(params);
+    return request.get(api.documentStructureGraph(datasetId, documentId), {
+      params: {
+        kind: params.kind,
+      },
+    });
+  },
+  deleteDocumentStructureGraph: (params: Record<string, any>) => {
+    const datasetId = getDatasetId(params);
+    const documentId = getDocumentId(params);
+    return request.delete(api.documentStructureGraph(datasetId, documentId), {
+      data: {
+        template_id: params.template_id,
+      },
+    });
+  },
   createChunk: async (payload: Record<string, any>) => {
     const datasetId = getDatasetId(payload);
     const documentId = getDocumentId(payload);

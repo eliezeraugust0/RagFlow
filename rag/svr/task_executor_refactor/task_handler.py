@@ -1,4 +1,4 @@
-#
+﻿#
 #  Copyright 2024 The InfiniFlow Authors. All Rights Reserved.
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,20 +23,29 @@ for handling document processing tasks with refactored, testable methods.
 import asyncio
 import logging
 import json
+from api.apps.restful_apis.chunk_api import _compilation_template_kind
+from rag.advanced_rag.knowlege_compile.artifact import artifact_map_from_chunks, artifact_plan_from_reduction, artifact_reduce_from_extracts, artifact_refine_from_plan
+from rag.advanced_rag.knowlege_compile.structure import (
+    CHAIN_KINDS,
+    compile_structure_from_text,
+    merge_compiled_structures,
+    validate_and_correct_chain,
+)
 import xxhash
 
 from timeit import default_timer as timer
-from typing import Callable, Dict, List, Optional
+from typing import AsyncIterator, Callable, Dict, List, Optional
 
-from api.db.services.document_service import DocumentService
+from api.db.services.document_service import DocumentService, queue_per_doc_raptor_task
 from api.db.services.knowledgebase_service import KnowledgebaseService
+from api.db.services.compilation_template_service import CompilationTemplateService
 from api.db.joint_services.memory_message_service import handle_save_to_memory_task
 from api.db.joint_services.tenant_model_service import (
     get_tenant_default_model_by_type,
     get_model_config_from_provider_instance
 )
 from api.db.services.llm_service import LLMBundle
-from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID
+from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID, clear_doc_chunking_counter, credit_doc_chunking_task
 from common.constants import LLMType
 from common.exceptions import TaskCanceledException
 from common.connection_utils import timeout
@@ -55,6 +64,82 @@ from rag.graphrag.general.index import run_graphrag_for_kb
 from api.db.services.file2document_service import File2DocumentService
 from rag.prompts.generator import run_toc_from_text
 from common import settings
+
+
+
+def _parser_config_compilation_template_ids(parser_config) -> list[str]:
+    if not isinstance(parser_config, dict):
+        return []
+    ids = parser_config.get("compilation_template_ids")
+    if isinstance(ids, list):
+        return [str(x).strip() for x in ids if isinstance(x, str) and x.strip()]
+    legacy = parser_config.get("compilation_template_id")
+    if isinstance(legacy, str) and legacy.strip():
+        return [legacy.strip()]
+    ext = parser_config.get("ext")
+    if isinstance(ext, dict):
+        ids = ext.get("compilation_template_ids")
+        if isinstance(ids, list):
+            return [str(x).strip() for x in ids if isinstance(x, str) and x.strip()]
+        legacy = ext.get("compilation_template_id")
+        if isinstance(legacy, str) and legacy.strip():
+            return [legacy.strip()]
+    return []
+
+
+def _resolve_template_chat_llm_id(parser_cfg: dict, ctx) -> str:
+    """Pick the chat model id for a knowledge-compilation template.
+
+    Resolution order:
+      1. The template's own ``llm_id`` (what the user picked in the
+         compilation-template panel).
+      2. The doc's ``parser_config.llm_id`` (the doc-level chunking
+         model).
+      3. ``ctx.llm_id`` (the chunking task's default).
+    """
+    if isinstance(parser_cfg, dict):
+        tid = parser_cfg.get("llm_id")
+        if isinstance(tid, str) and tid.strip():
+            return tid.strip()
+    doc_cfg = getattr(ctx, "parser_config", None) or {}
+    if isinstance(doc_cfg, dict):
+        did = doc_cfg.get("llm_id")
+        if isinstance(did, str) and did.strip():
+            return did.strip()
+    return ctx.llm_id
+
+
+# Document-structure compilation tuning.
+# - COMPILE_BATCH_CHUNKS bounds how many source chunks are handed to a single
+#   compile_structure_from_text() invocation (the call fans them out across
+#   max_workers internally, so a moderate window keeps memory + LLM-context
+#   pressure predictable for long docs).
+# - MERGE_MAX_DOCS bounds how many compiled ES-ready docs may accumulate
+#   before we flush them through merge_compiled_structures(). The merger
+#   does pairwise cosine + LLM duplicate-judging, so it is the more expensive
+#   step; we cap the per-flush set to keep the local-dedup buckets tractable.
+_DOC_STRUCTURE_COMPILE_BATCH_CHUNKS = 4
+_DOC_STRUCTURE_MERGE_MAX_DOCS = 512
+
+# Artifact-MAP tuning: how many chunks to feed per artifact_map_from_chunks
+# invocation. The function does its own per-call resume-set load + ES persist,
+# so smaller batches mean more (small) ES round-trips but a flat memory
+# footprint. 64 keeps the resume-set re-reads cheap while leaving room for the
+# function's internal split_chunks packing to do real work.
+_ARTIFACT_MAP_BATCH_CHUNKS = 64
+
+# Hard wall on the chain-validator LLM correction step. ``list`` and
+# ``timeline`` kinds run this just before each merge flush; anything
+# longer than this is treated as a blocked LLM and the uncorrected docs
+# are flushed instead.
+_STRUCTURE_CHAIN_CORRECTION_TIMEOUT_S = 120.0
+
+# Per-node cap on source_chunk_ids carried by the canvas graph blob. Pages
+# can accumulate hundreds of source chunks; the graph response is meant for
+# fast canvas rendering, not full provenance audit, so we trim each node's
+# list. The full per-page list is still available on the artifact_page row
+# the UI deep-links into.
+_ARTIFACT_GRAPH_MAX_CHUNK_IDS_PER_NODE = 64
 
 
 class TaskHandler:
@@ -85,15 +170,34 @@ class TaskHandler:
         self._task_context = ctx
         self._billing_hook = billing_hook
 
+    @staticmethod
+    def _is_standard_chunking_task(task_type: str) -> bool:
+        task_type = (task_type or "").lower()
+        return task_type not in {
+            "memory",
+            "raptor",
+            "graphrag",
+            "mindmap",
+            "artifact",
+            "evaluation",
+            "reembedding",
+            "clone",
+        } and not task_type.startswith("dataflow")
+
     async def handle_task(self) -> None:
         try:
             await self.handle()
+        except Exception:
+            if self._is_standard_chunking_task(self._task_context.task_type):
+                clear_doc_chunking_counter(self._task_context.doc_id)
+            raise
         finally:
             task_id = self._task_context.id
             task_tenant_id = self._task_context.tenant_id
             task_dataset_id = self._task_context.kb_id
             task_doc_id = self._task_context.doc_id
             if self._task_context.has_canceled_func(task_id):
+                clear_doc_chunking_counter(task_doc_id)
                 try:
                     exists = await thread_pool_exec(
                         settings.docStoreConn.index_exist,
@@ -134,7 +238,7 @@ class TaskHandler:
             ctx.progress_cb(-1, msg="Task has been canceled.")
             return
 
-        # Language defaults to "Chinese" via TaskContext._DEFAULTS — safe to bind model directly.
+        # Language defaults to "Chinese" via TaskContext._DEFAULTS 鈥?safe to bind model directly.
         # Bind embedding model (matching original do_handle_task order: bind + init_kb before routing)
         result = await self._bind_embedding_model()
         if result is None:
@@ -154,12 +258,12 @@ class TaskHandler:
                 return
 
             # Route to appropriate handler
-            if task_type == "raptor":
-                await self._run_raptor(embedding_model, vector_size)
-            elif task_type == "graphrag":
+            if task_type == "graphrag":
                 await self._run_graphrag(embedding_model)
             elif task_type == "mindmap":
                 ctx.progress_cb(1, "place holder")
+            elif task_type == "artifact":
+                await self._run_artifact(embedding_model)
             elif task_type == "evaluation":
                 await self._run_evaluation()
             elif task_type == "reembedding":
@@ -167,7 +271,7 @@ class TaskHandler:
             elif task_type == "clone":
                 await self._run_clone()
             else:
-                await self._run_standard_chunking(embedding_model)
+                await self._run_standard_chunking(embedding_model, vector_size)
 
 
     def _init_kb(self, vector_size: int) -> None:
@@ -234,6 +338,7 @@ class TaskHandler:
         self,
         embedding_model: LLMBundle,
         vector_size: int,
+        mark_done: bool = True,
     ) -> None:
         """Run RAPTOR summary generation."""
         ctx = self._task_context
@@ -285,7 +390,7 @@ class TaskHandler:
                     chat_mdl=chat_model,
                     embd_mdl=embedding_model,
                     vector_size=vector_size,
-                    doc_ids=ctx.doc_ids,
+                    doc_ids=ctx.doc_ids or [ctx.doc_id],
                 )
 
             ctx.recording_context.record("raptor_chunks", chunks)
@@ -293,7 +398,7 @@ class TaskHandler:
 
             # Insert RAPTOR chunks
             if chunks:
-                task_doc_id = (ctx.doc_ids or [GRAPH_RAPTOR_FAKE_DOC_ID])[0]
+                task_doc_id = (ctx.doc_ids or [ctx.doc_id] or [GRAPH_RAPTOR_FAKE_DOC_ID])[0]
                 chunk_service = ChunkService(ctx=ctx)
                 insert_result = await chunk_service.insert_chunks(ctx.id, task_tenant_id, task_dataset_id, chunks)
                 if insert_result:
@@ -312,14 +417,36 @@ class TaskHandler:
                 if cleaned_chunks:
                     ctx.progress_cb(msg=f"Cleaned up {cleaned_chunks} stale RAPTOR chunks.")
 
+                # Build the per-doc RAPTOR tree graph from the just-
+                # inserted summaries. Each chunk in ``chunks`` carries
+                # the doc_id it was written under (real doc id for
+                # scope="file"; GRAPH_RAPTOR_FAKE_DOC_ID for the
+                # dataset-scope path). We materialize one graph row per
+                # distinct doc_id so the dataset structure-graph
+                # endpoint can surface a RAPTOR tab per document.
+                # Failure here is best-effort — the summaries are
+                # already persisted; the tab just won't render.
+                raptor_doc_ids = {
+                    str(c.get("doc_id")) for c in chunks if c.get("doc_id")
+                }
+                for raptor_doc_id in raptor_doc_ids:
+                    try:
+                        await raptor_service._persist_raptor_graph_to_es(raptor_doc_id)
+                    except Exception:
+                        logging.exception(
+                            "raptor_graph: build failed for kb=%s doc=%s",
+                            task_dataset_id, raptor_doc_id,
+                        )
+
                 # Update document stats
                 if ctx.write_interceptor:
                     ctx.write_interceptor.intercept("DocumentService.increment_chunk_num")
                 else:
                     DocumentService.increment_chunk_num(task_doc_id, task_dataset_id, token_count, len(chunks), 0)
 
-            ctx.recording_context.record("task_status", "completed")
-            ctx.progress_cb(prog=1.0, msg="RAPTOR done")
+            if mark_done:
+                ctx.recording_context.record("task_status", "completed")
+                ctx.progress_cb(prog=1.0, msg="RAPTOR done")
 
     async def _run_graphrag(
         self,
@@ -399,7 +526,20 @@ class TaskHandler:
 
     async def _run_standard_chunking(
         self,
-        embedding_model: LLMBundle
+        embedding_model: LLMBundle,
+        vector_size: int,
+    ) -> None:
+        ctx = self._task_context
+        try:
+            await self._run_standard_chunking_impl(embedding_model, vector_size)
+        except Exception:
+            clear_doc_chunking_counter(ctx.doc_id)
+            raise
+
+    async def _run_standard_chunking_impl(
+        self,
+        embedding_model: LLMBundle,
+        vector_size: int,
     ) -> None:
         """Run standard chunking pipeline."""
         ctx = self._task_context
@@ -431,7 +571,14 @@ class TaskHandler:
         logging.info("Build document {}: {:.2f}s".format(ctx.name, timer() - start_ts))
 
         if not chunks:
-            ctx.progress_cb(1., msg=f"No chunk built from {ctx.name}")
+            ctx.progress_cb(msg=f"No chunk built from {ctx.name}")
+            if not await self._run_document_post_chunking_if_last(
+                embedding_model, vector_size, task_start_ts, 0, 0,
+            ):
+                return
+            task_time_cost = timer() - task_start_ts
+            ctx.recording_context.record("task_status", "completed")
+            ctx.progress_cb(prog=1.0, msg="Task done ({:.2f}s)".format(task_time_cost))
             return
 
         ctx.progress_cb(msg="Generate {} chunks".format(len(chunks)))
@@ -457,10 +604,10 @@ class TaskHandler:
         logging.info(progress_message)
         ctx.progress_cb(msg=progress_message)
 
-        # Build TOC if needed
+        # Build TOC if needed (TOC continues to run in parallel during ingest;
+        # artifact_compilation has been moved to AFTER the chunk insert below
+        # because REFINE needs to look the source chunks up in ES by id).
         toc_thread = None
-        if ctx.parser_id.lower() == "naive" and ctx.parser_config.get("toc_extraction", False):
-            toc_thread = asyncio.create_task(asyncio.to_thread(self._build_toc, ctx, chunks, ctx.progress_cb))
 
         # Insert chunks
         chunk_count = len(set([chunk["id"] for chunk in chunks]))
@@ -469,6 +616,7 @@ class TaskHandler:
         chunk_service = ChunkService(ctx=ctx)
 
         if ctx.has_canceled_func(task_id):
+            clear_doc_chunking_counter(task_doc_id)
             ctx.progress_cb(-1, msg="Task has been canceled.")
             return
 
@@ -478,6 +626,7 @@ class TaskHandler:
 
         if not insert_result:
             ctx.recording_context.record("insertion_result", "failed")
+            clear_doc_chunking_counter(task_doc_id)
             return
         ctx.recording_context.record("insertion_result", "success")
 
@@ -487,12 +636,8 @@ class TaskHandler:
 
         ctx.progress_cb(msg="Indexing done ({:.2f}s).".format(timer() - start_ts))
 
-        toc_chunk = await self._process_toc_thread(toc_thread)
-        if toc_chunk:
-            ctx.recording_context.record("toc_chunk", [toc_chunk])
-            await post_processor.insert_toc_chunk(toc_chunk, chunk_service)
-
         if ctx.has_canceled_func(task_id):
+            clear_doc_chunking_counter(task_doc_id)
             ctx.progress_cb(-1, msg="Task has been canceled.")
             return
 
@@ -501,6 +646,11 @@ class TaskHandler:
             ctx.write_interceptor.intercept("DocumentService.increment_chunk_num")
         else:
             DocumentService.increment_chunk_num(task_doc_id, task_dataset_id, token_count, chunk_count, 0)
+
+        if not await self._run_document_post_chunking_if_last(
+            embedding_model, vector_size, task_start_ts, len(chunks), token_count,
+        ):
+            return
 
         task_time_cost = timer() - task_start_ts
         ctx.recording_context.record("task_status", "completed")
@@ -513,6 +663,294 @@ class TaskHandler:
             )
         )
 
+    async def _run_document_post_chunking_if_last(
+        self,
+        embedding_model: LLMBundle,
+        vector_size: int,
+        task_start_ts: float,
+        chunks_len: int,
+        token_count: int,
+    ) -> bool:
+        ctx = self._task_context
+        task_id = ctx.id
+        task_doc_id = ctx.doc_id
+
+        if ctx.has_canceled_func(task_id):
+            clear_doc_chunking_counter(task_doc_id)
+            ctx.progress_cb(-1, msg="Task has been canceled.")
+            return False
+
+        remaining_chunking_tasks = 0 if ctx.write_interceptor else credit_doc_chunking_task(task_doc_id, task_id)
+        if remaining_chunking_tasks != 0:
+            if remaining_chunking_tasks is not None and remaining_chunking_tasks < 0:
+                logging.warning(
+                    "Chunking counter for doc %s is missing or expired after task %s; "
+                    "skip post-processing to avoid duplicate finalizers.",
+                    task_doc_id,
+                    task_id,
+                )
+            else:
+                logging.info(
+                    "Chunk doc(%s), page(%s-%s), chunks(%s), token(%s), elapsed:%.2f; "
+                    "waiting for %s chunking task(s) before post-processing",
+                    ctx.name,
+                    ctx.from_page,
+                    ctx.to_page,
+                    chunks_len,
+                    token_count,
+                    timer() - task_start_ts,
+                    remaining_chunking_tasks,
+                )
+            return True
+
+        # I am the unique last chunking task for this doc. The Redis counter is
+        # decremented atomically, and the per-task done sentinel prevents retry
+        # double-credit.
+        # Document-structure compile and RAPTOR are independent post-chunking
+        # passes — they read the same chunks but write disjoint ES rows
+        # (compile_kwd in {list,set,hypergraph,...} vs raptor_kwd="raptor"
+        # + compile_kwd="raptor_graph"). Run them concurrently so the slower
+        # of the two bounds wall time instead of their sum.
+        async def _maybe_run_raptor():
+            raptor_cfg = (ctx.parser_config or {}).get("raptor") or {}
+            if not raptor_cfg.get("use_raptor"):
+                return
+            try:
+                ok_doc, doc_obj = DocumentService.get_by_id(task_doc_id)
+                if ok_doc and doc_obj is not None:
+                    ctx.progress_cb(msg="Starting RAPTOR task.")
+                    await self._run_raptor(embedding_model, vector_size, mark_done=False)
+                else:
+                    logging.warning(
+                        "raptor: cannot resolve doc %s to queue per-doc task", task_doc_id,
+                    )
+            except Exception:
+                logging.exception(
+                    "raptor: failed to queue per-doc task for doc %s", task_doc_id,
+                )
+
+        original_progress_cb = getattr(ctx, "_progress_cb", None)
+        if original_progress_cb is not None:
+            ctx._progress_cb = self._cap_done_progress(original_progress_cb)
+        try:
+            # Structure-compile failures still propagate (prior behavior);
+            # RAPTOR failures are swallowed inside _maybe_run_raptor (also prior
+            # behavior), so a bare gather() is enough — no return_exceptions
+            # needed.
+            await asyncio.gather(
+                self._run_document_structure_compile(embedding_model),
+                _maybe_run_raptor(),
+            )
+        finally:
+            if original_progress_cb is not None:
+                ctx._progress_cb = original_progress_cb
+            clear_doc_chunking_counter(task_doc_id)
+
+        if ctx.has_canceled_func(task_id):
+            clear_doc_chunking_counter(task_doc_id)
+            ctx.progress_cb(-1, msg="Task has been canceled.")
+            return False
+        return True
+
+    @staticmethod
+    def _cap_done_progress(progress_cb: Callable) -> Callable:
+        def capped_progress(*args, **kwargs):
+            args = list(args)
+            if args:
+                prog = args[0]
+                if isinstance(prog, (int, float)) and not isinstance(prog, bool) and prog >= 1:
+                    args[0] = 0.99
+            if "prog" in kwargs:
+                prog = kwargs["prog"]
+                if isinstance(prog, (int, float)) and not isinstance(prog, bool) and prog >= 1:
+                    kwargs["prog"] = 0.99
+            return progress_cb(*args, **kwargs)
+
+        return capped_progress
+
+    async def _run_document_structure_compile(self, embedding_model: LLMBundle) -> None:
+        """Run document-scoped knowledge compilation for non-artifact templates.
+
+        Streams the doc's chunks from the doc-store in batches of
+        ``_DOC_STRUCTURE_COMPILE_BATCH_CHUNKS`` (so memory stays bounded for
+        long documents) and fans each batch out to every configured
+        non-artifact template:
+
+          1. Per batch, per template: feed the batch through
+             ``compile_structure_from_text`` and extend that template's
+             ``accumulated`` list with the returned ES-ready docs.
+          2. Per template: whenever ``accumulated`` reaches
+             ``_DOC_STRUCTURE_MERGE_MAX_DOCS``, flush it through
+             ``merge_compiled_structures``.
+          3. After the stream finishes, drain each template's remainder
+             with a final flush.
+
+        Streaming once and fanning out keeps the doc-store read cost
+        constant in the number of templates.
+        """
+        ctx = self._task_context
+        template_ids = _parser_config_compilation_template_ids(ctx.parser_config)
+        if not template_ids:
+            return
+
+        # Resolve template configs up-front; drop artifact + invalid entries.
+        active_templates: list[tuple[str, dict]] = []
+        for template_id in template_ids:
+            template = CompilationTemplateService.get_saved(template_id, ctx.tenant_id)
+            if not template:
+                logging.warning("document_structure_compile: template %s not found", template_id)
+                continue
+            parser_cfg = template.get("config") or {}
+            if not isinstance(parser_cfg, dict):
+                logging.warning("document_structure_compile: template %s config is invalid", template_id)
+                continue
+            kind = _compilation_template_kind(parser_cfg.get("kind"))
+            if not kind or kind == "artifacts":
+                continue
+            active_templates.append((template_id, parser_cfg))
+
+        if not active_templates:
+            return
+
+        # Build a per-template chat_mdl using the template's own llm_id,
+        # with a cache so two templates picking the same model share a
+        # single LLMBundle. Templates whose llm_id cannot be resolved
+        # are dropped with a warning rather than silently failing.
+        llm_bundle_cache: dict[str, LLMBundle] = {}
+        chat_mdl_by_tid: dict[str, LLMBundle] = {}
+        filtered_templates: list[tuple[str, dict]] = []
+        for template_id, parser_cfg in active_templates:
+            chat_llm_id = _resolve_template_chat_llm_id(parser_cfg, ctx)
+            if chat_llm_id not in llm_bundle_cache:
+                try:
+                    cfg = get_model_config_from_provider_instance(
+                        ctx.tenant_id, LLMType.CHAT, chat_llm_id,
+                    )
+                    llm_bundle_cache[chat_llm_id] = LLMBundle(
+                        ctx.tenant_id, cfg, lang=ctx.language,
+                    )
+                except Exception:
+                    logging.exception(
+                        "document_structure_compile: cannot resolve chat model %s for template %s; skipping",
+                        chat_llm_id, template_id,
+                    )
+                    continue
+            chat_mdl_by_tid[template_id] = llm_bundle_cache[chat_llm_id]
+            filtered_templates.append((template_id, parser_cfg))
+
+        if not filtered_templates:
+            return
+        active_templates = filtered_templates
+
+        progress_cb = ctx.progress_cb
+        total = len(active_templates)
+
+        # Per-template accumulators + aggregate counters. ``template_kinds``
+        # is captured up-front so ``_flush`` knows whether to run the
+        # chain-shape validator (only ``list`` / ``timeline`` kinds qualify).
+        accumulators: dict[str, list[dict]] = {tid: [] for tid, _ in active_templates}
+        template_kinds: dict[str, str] = {
+            tid: _compilation_template_kind((cfg or {}).get("kind"))
+            for tid, cfg in active_templates
+        }
+        agg_infos: dict[str, dict] = {
+            tid: {"inserted": 0, "updated": 0, "duplicates_dropped": 0}
+            for tid, _ in active_templates
+        }
+        # Map ``chunk_id → content_with_weight`` so the chain validator can
+        # show the LLM the source text behind any flagged relations. We
+        # populate this as each batch streams in.
+        chunks_by_id: dict[str, str] = {}
+
+        async def _flush(template_id: str) -> None:
+            acc = accumulators[template_id]
+            if not acc:
+                return
+            kind = template_kinds.get(template_id, "")
+            if kind in CHAIN_KINDS:
+                # Best-effort chain validation; on timeout / exception we
+                # fall through with the uncorrected accumulator so the
+                # merge phase still runs.
+                try:
+                    acc = await asyncio.wait_for(
+                        validate_and_correct_chain(
+                            acc,
+                            chunks_by_id,
+                            chat_mdl_by_tid[template_id],
+                            kind,
+                            callback=progress_cb,
+                        ),
+                        timeout=_STRUCTURE_CHAIN_CORRECTION_TIMEOUT_S,
+                    )
+                    accumulators[template_id] = acc
+                except asyncio.TimeoutError:
+                    logging.warning(
+                        "chain validate: timed out after %ss for template %s; using uncorrected docs",
+                        _STRUCTURE_CHAIN_CORRECTION_TIMEOUT_S, template_id,
+                    )
+                except Exception:
+                    logging.exception(
+                        "chain validate: unexpected failure for template %s; using uncorrected docs",
+                        template_id,
+                    )
+            info = await merge_compiled_structures(
+                acc,
+                chat_mdl_by_tid[template_id],
+                embedding_model,
+                ctx.tenant_id,
+                ctx.kb_id,
+                compilation_template_id=template_id,
+            )
+            acc.clear()
+            if isinstance(info, dict):
+                agg = agg_infos[template_id]
+                for k in ("inserted", "updated", "duplicates_dropped"):
+                    agg[k] = agg.get(k, 0) + int(info.get(k, 0) or 0)
+
+        progress_cb(msg=f"Start document knowledge compilation ({total} template(s)) ...")
+
+        batch_no = 0
+        async for batch in self._load_chunks_for_doc(
+            ctx.tenant_id, ctx.kb_id, ctx.doc_id,
+            batch_size=_DOC_STRUCTURE_COMPILE_BATCH_CHUNKS,
+        ):
+            batch_no += 1
+            # Snapshot this batch's chunks for the chain validator before
+            # fanning out to templates. Only the (id, content) pair is
+            # captured — keeps memory linear in the doc, not in the
+            # template count.
+            for chunk in batch:
+                cid = chunk.get("id")
+                if isinstance(cid, str) and cid not in chunks_by_id:
+                    text = chunk.get("content_with_weight") or ""
+                    chunks_by_id[cid] = text if isinstance(text, str) else ""
+            for idx, (template_id, parser_cfg) in enumerate(active_templates):
+                progress_cb(
+                    msg=f"  compile batch {batch_no} ({len(batch)} chunks) for template ({idx + 1}/{total})"
+                )
+                docs = await compile_structure_from_text(
+                    batch,
+                    parser_cfg,
+                    chat_mdl_by_tid[template_id],
+                    embedding_model,
+                    ctx.doc_id,
+                    language=ctx.language,
+                    callback=progress_cb,
+                    compilation_template_id=template_id,
+                )
+                if docs:
+                    accumulators[template_id].extend(docs)
+                if len(accumulators[template_id]) >= _DOC_STRUCTURE_MERGE_MAX_DOCS:
+                    progress_cb(
+                        msg=f"  merge flush ({len(accumulators[template_id])} docs) for template ({idx + 1}/{total})"
+                    )
+                    await _flush(template_id)
+
+        for idx, (template_id, _parser_cfg) in enumerate(active_templates):
+            await _flush(template_id)
+            agg = agg_infos[template_id]
+            ctx.recording_context.record(f"document_structure_compile:{template_id}", agg)
+            progress_cb(msg=f"Document knowledge compilation done ({idx + 1}/{total}): {agg}")
 
     async def _process_toc_thread(self, toc_thread):
         try:
@@ -529,6 +967,591 @@ class TaskHandler:
         from common import settings
         """Get binary from storage."""
         return await thread_pool_exec(settings.STORAGE_IMPL.get, bucket, name)
+    
+    async def _run_artifact(self, embedding_model):
+        """KB-wide artifact compilation task. Runs after the user clicks the
+        "Artifact" button in the dataset generate menu. Iterates every doc in
+        the KB whose parser config has ``compilation_template_ids`` selected,
+        runs MAP per-doc (which uses ES-stored resume rows to skip
+        chunks already processed in a previous run), then runs REDUCE / PLAN /
+        REFINE KB-wide and persists pages.
+
+        Batching: each MAP call uses ``batch_size_cap=8`` and
+        ``window_fraction=0.5`` 鈥?i.e. roll over to a new batch when the
+        current batch reaches 8 chunks OR its accumulated token count
+        exceeds 50% of the chat model's ``max_length``.
+        """
+        ctx = self._task_context
+        progress = ctx.progress_cb
+        progress(0.0, "Loading documents for artifact compilation...")
+
+        # 1. Resolve KB metadata for PLAN.
+        ok, kb = KnowledgebaseService.get_by_id(ctx.kb_id)
+        if not ok:
+            progress(-1, f"KB {ctx.kb_id} not found.")
+            return
+        kb_name = kb.name
+        kb_description = kb.description
+
+        # 2. Pick docs eligible for artifact compilation (those with a
+        # compilation_template_ids stamped into their parser_config). The
+        # frontend Artifact button targets the KB, but the per-doc opt-in
+        # is what gates inclusion.
+        all_docs, _ = await thread_pool_exec(
+            DocumentService.get_by_kb_id,
+            kb_id=ctx.kb_id, page_number=0, items_per_page=0,
+            orderby="create_time", desc=False,
+            keywords="", run_status=[], types=[], suffix=[],
+        )
+        eligible = []
+        for d in all_docs or []:
+            pc = d.get("parser_config") or {}
+            for template_id in _parser_config_compilation_template_ids(pc):
+                template = CompilationTemplateService.get_saved(template_id, ctx.tenant_id)
+                config = template.get("config") if template else {}
+                kind = _compilation_template_kind(config.get("kind") if isinstance(config, dict) else "")
+                if kind == "artifacts":
+                    eligible.append((d, template_id))
+                    break
+        if not eligible:
+            progress(1.0, "No documents are configured for artifact compilation.")
+            return
+
+        # 3. Resolve chat models. MAP is per-(doc, template) so each pair
+        # uses its template's own ``llm_id``. REDUCE / PLAN / REFINE are
+        # KB-wide and need exactly one model — we pick the **first
+        # eligible template's** ``llm_id`` as the canonical KB chat
+        # model. The tenant default is a fallback for templates that
+        # somehow still have no ``llm_id`` resolved.
+        llm_bundle_cache: dict[str, LLMBundle] = {}
+
+        def _bundle_for(llm_id: str | None) -> LLMBundle:
+            key = (llm_id or "").strip() or "__tenant_default__"
+            cached = llm_bundle_cache.get(key)
+            if cached is not None:
+                return cached
+            try:
+                if key == "__tenant_default__":
+                    cfg = get_tenant_default_model_by_type(ctx.tenant_id, LLMType.CHAT)
+                else:
+                    cfg = get_model_config_from_provider_instance(
+                        ctx.tenant_id, LLMType.CHAT, key,
+                    )
+            except Exception:
+                logging.exception(
+                    "artifact: chat model resolution failed for llm_id=%s (kb=%s); falling back to tenant default",
+                    key, ctx.kb_id,
+                )
+                cfg = get_tenant_default_model_by_type(ctx.tenant_id, LLMType.CHAT)
+                key = "__tenant_default__"
+                cached = llm_bundle_cache.get(key)
+                if cached is not None:
+                    return cached
+            bundle = LLMBundle(ctx.tenant_id, cfg, lang=ctx.language)
+            llm_bundle_cache[key] = bundle
+            return bundle
+
+        def _stage_cb(prefix: str):
+            def _cb(*args, **kwargs):
+                try:
+                    if args and isinstance(args[0], (int, float)):
+                        msg = args[1] if len(args) > 1 else kwargs.get("msg", "")
+                        progress(msg=f"{prefix} {msg}")
+                    else:
+                        msg = kwargs.get("msg") or (args[0] if args else "")
+                        progress(msg=f"{prefix} {msg}")
+                except Exception:
+                    logging.exception("artifact: progress callback failed")
+            return _cb
+
+        # 4. MAP per eligible doc. Each MAP call's own resume mechanism
+        # (artifact_map_extract rows keyed by chunk_id) skips chunks that
+        # were already processed in a prior run 鈥?this is the incremental
+        # behavior the user asked for.
+        # ``kb_chat_llm_id`` is captured from the first eligible template
+        # and used as the canonical chat model for REDUCE/PLAN/REFINE.
+        kb_chat_llm_id: str | None = None
+        n_docs = len(eligible)
+        for i, (doc, template_id) in enumerate(eligible):
+            doc_id = doc["id"]
+            progress(0.05 + 0.6 * (i / n_docs), f"MAP {i + 1}/{n_docs}: {doc.get('name', doc_id)}")
+
+            # Resolve the per-doc template's config (different docs may use
+            # different templates within the same KB).
+            template = CompilationTemplateService.get_saved(template_id, ctx.tenant_id)
+            if not template:
+                logging.warning("artifact: template %s not found for doc %s; skipping", template_id, doc_id)
+                continue
+            parser_cfg = template.get("config") or {}
+
+            map_llm_id = (parser_cfg.get("llm_id") or "").strip() if isinstance(parser_cfg, dict) else ""
+            map_chat_mdl = _bundle_for(map_llm_id)
+            if kb_chat_llm_id is None:
+                # First eligible template wins — canonical for KB-wide
+                # REDUCE/PLAN/REFINE further down.
+                kb_chat_llm_id = map_llm_id or None
+
+            # Stream the doc's chunks in batches and call MAP per batch so
+            # peak memory stays bounded for long docs. Each MAP call has its
+            # own resume mechanism (artifact_map_extract rows keyed by
+            # chunk_id), so batching is correct end-to-end: a batch whose
+            # chunks were already processed in a prior run is a near-no-op.
+            agg = {"entities": 0, "concepts": 0, "claims": 0, "relations": 0}
+            saw_any = False
+            batch_no = 0
+            async for batch in self._load_chunks_for_doc(
+                ctx.tenant_id, ctx.kb_id, doc_id,
+                batch_size=_ARTIFACT_MAP_BATCH_CHUNKS,
+            ):
+                saw_any = True
+                batch_no += 1
+                try:
+                    phase1 = await artifact_map_from_chunks(
+                        chunks=batch,
+                        chat_mdl=map_chat_mdl,
+                        embd_mdl=embedding_model,
+                        doc_id=doc_id,
+                        tenant_id=ctx.tenant_id,
+                        kb_id=ctx.kb_id,
+                        language=ctx.language,
+                        callback=_stage_cb(f"[artifact MAP {i + 1}/{n_docs} b{batch_no}]"),
+                        parser_config=parser_cfg,
+                        batch_size_cap=8,
+                        window_fraction=0.5,
+                    )
+                except Exception:
+                    logging.exception("artifact: MAP failed for doc %s batch %d", doc_id, batch_no)
+                    continue
+                for k in agg.keys():
+                    agg[k] += len(phase1.get(k) or [])
+
+            if not saw_any:
+                logging.info("artifact: no chunks for doc %s; skipping", doc_id)
+                continue
+            logging.info(
+                "artifact: MAP doc=%s entities=%d concepts=%d claims=%d relations=%d (batches=%d)",
+                doc_id, agg["entities"], agg["concepts"], agg["claims"], agg["relations"], batch_no,
+            )
+
+        # 5. REDUCE / PLAN / REFINE KB-wide. Use the first eligible
+        # template's llm_id as the canonical KB chat model; tenant
+        # default kicks in only if no eligible template had one.
+        kb_chat_mdl = _bundle_for(kb_chat_llm_id)
+        try:
+            progress(0.65, "Reducing extracts KB-wide...")
+            await artifact_reduce_from_extracts(
+                chat_mdl=kb_chat_mdl,
+                embd_mdl=embedding_model,
+                tenant_id=ctx.tenant_id,
+                kb_id=ctx.kb_id,
+                force_rerun=True,
+                callback=_stage_cb("[artifact REDUCE]"),
+            )
+
+            progress(0.75, "Planning artifact pages...")
+            await artifact_plan_from_reduction(
+                chat_mdl=kb_chat_mdl,
+                embd_mdl=embedding_model,
+                tenant_id=ctx.tenant_id,
+                kb_id=ctx.kb_id,
+                kb_name=kb_name,
+                kb_description=kb_description,
+                force_rerun=True,
+                callback=_stage_cb("[artifact PLAN]"),
+            )
+
+            progress(0.85, "Refining pages...")
+            pages = await artifact_refine_from_plan(
+                chat_mdl=kb_chat_mdl,
+                embd_mdl=embedding_model,
+                tenant_id=ctx.tenant_id,
+                kb_id=ctx.kb_id,
+                force_rerun=True,
+                callback=_stage_cb("[artifact REFINE]"),
+            )
+        except Exception:
+            logging.exception("artifact: REDUCE/PLAN/REFINE failed for kb %s", ctx.kb_id)
+            progress(-1, "Artifact pipeline failed during REDUCE/PLAN/REFINE.")
+            return
+
+        # 6. Persist searchable artifact_page rows.
+        try:
+            await self._persist_artifact_pages_to_es(ctx, pages or [], embedding_model)
+        except Exception:
+            logging.exception("artifact: ES persist failed for kb %s", ctx.kb_id)
+
+        # 7. Materialize the canvas graph from the refined pages.
+        # This is what the dataset Artifact tab's graph view reads.
+        try:
+            await self._persist_artifact_page_graph_to_es(ctx, pages or [])
+        except Exception:
+            logging.exception("artifact: page-graph persist failed for kb %s", ctx.kb_id)
+
+        progress(1.0, f"Artifact compiled {len(pages or [])} page(s).")
+
+    @staticmethod
+    async def _load_chunks_for_doc(
+        tenant_id: str,
+        kb_id: str,
+        doc_id: str,
+        batch_size: int = 500,
+    ) -> AsyncIterator[List[Dict]]:
+        """Stream a document's chunks from the doc store one batch at a time.
+
+        Async generator that yields successive batches of up to ``batch_size``
+        chunks. Order is pushed to the doc store via
+        ``OrderByExpr().asc("page_num_int").asc("top_int")`` so callers do
+        not need to re-sort. Rows with a ``compile_kwd`` marker (artifact
+        pages, structure entities, etc.) are filtered out defensively.
+
+        Memory is bounded by ``batch_size``: at most one page is materialised
+        at a time, so long documents do not balloon the worker's heap.
+        """
+        from common.doc_store.doc_store_base import OrderByExpr
+
+        index_nm = search.index_name(tenant_id)
+        if not settings.docStoreConn.index_exist(index_nm, kb_id):
+            return
+
+        select_fields = [
+            "id", "doc_id", "content_with_weight",
+            "page_num_int", "top_int",
+        ]
+        order_by = OrderByExpr()
+        order_by.asc("page_num_int")
+        order_by.asc("top_int")
+
+        offset = 0
+        while True:
+            try:
+                res = await thread_pool_exec(
+                    settings.docStoreConn.search,
+                    select_fields, [], {"doc_id": [doc_id], "available_int": 1},
+                    [], order_by, offset, batch_size,
+                    index_nm, [kb_id],
+                )
+                field_map = settings.docStoreConn.get_fields(res, select_fields)
+            except Exception:
+                logging.exception("load_chunks_for_doc: failed to load chunks for doc=%s", doc_id)
+                return
+            if not field_map:
+                return
+
+            batch: List[Dict] = []
+            for row_id, row in field_map.items():
+                if row.get("compile_kwd"):
+                    continue
+                batch.append({
+                    "id": row_id,
+                    "doc_id": row.get("doc_id") or doc_id,
+                    "content_with_weight": row.get("content_with_weight") or "",
+                    "page_num_int": row.get("page_num_int", 0),
+                    "top_int": row.get("top_int", 0),
+                })
+            if batch:
+                yield batch
+            if len(field_map) < batch_size:
+                return
+            offset += batch_size
+
+    async def _persist_artifact_pages_to_es(
+        self, ctx: TaskContext, pages: List[Dict], embd_mdl,
+    ) -> None:
+        """Insert one ES row per generated artifact page using the
+        knowledge-compilation schema:
+
+          id                  xxh64(kb_id + ":" + slug)        鈥?16-char hex
+          compile_kwd         "artifact_page"                  鈥?marker (unchanged)
+          slug_kwd            page.slug
+          title_kwd           page.title
+          page_type_kwd       page.page_type
+          entity_names_kwd    page.entity_names
+          outlinks_kwd        page.outlinks
+          related_kb_pages_kwd page.related_kb_pages
+          source_chunk_ids    page.source_chunk_ids            (pass-through)
+          source_doc_ids      page.source_doc_ids              (pass-through)
+          kb_id               ctx.kb_id                        (pass-through)
+          content_with_weight rendered markdown                鈥?for UI render
+          content_ltks /
+          content_sm_ltks     tokenize(content_md + summary)   鈥?for keyword search
+          q_<dim>_vec         embed(summary)                   鈥?for vector search
+
+        ``action`` is intentionally not stored 鈥?it's a planner artifact
+        and has no meaning post-write.
+        """
+        if not pages:
+            return
+
+        from rag.nlp import rag_tokenizer
+
+        index = search.index_name(ctx.tenant_id)
+        kb_id_str = str(ctx.kb_id)
+
+        # Batch the summary embeddings in one model call. The encoder rejects
+        # empty strings on most providers, so swap empties for a single space 鈥?
+        # they still yield a vector but contribute nothing meaningful, which
+        # matches the "no summary" page's lack of semantic signal.
+        summaries = [(p.get("summary") or "").strip() for p in pages]
+        embed_inputs = [s if s else " " for s in summaries]
+        try:
+            embeddings, _ = await thread_pool_exec(embd_mdl.encode, embed_inputs)
+        except Exception:
+            logging.exception("artifact_persist: summary embedding batch failed for kb=%s", kb_id_str)
+            return
+        try:
+            n_emb = len(embeddings) if embeddings is not None else 0
+        except TypeError:
+            n_emb = 0
+        if n_emb != len(pages):
+            logging.warning(
+                "artifact_persist: embedding count %d != pages %d for kb=%s; aborting",
+                n_emb, len(pages), kb_id_str,
+            )
+            return
+
+        rows: List[Dict] = []
+        for page, vec in zip(pages, embeddings):
+            slug = page.get("slug") or ""
+            if not slug:
+                continue
+            title = page.get("title") or slug
+            summary = page.get("summary") or ""
+            content_md = (
+                page.get("content_md_rendered")
+                or page.get("content_md")
+                or page.get("content_md_raw")
+                or ""
+            )
+
+            vec_list = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+            if not vec_list:
+                logging.warning("artifact_persist: empty embedding for slug=%s; skipping", slug)
+                continue
+
+            text_for_search = (content_md + "\n\n" + summary).strip()
+            content_ltks = rag_tokenizer.tokenize(text_for_search) if text_for_search else ""
+            content_sm_ltks = (
+                rag_tokenizer.fine_grained_tokenize(content_ltks) if content_ltks else ""
+            )
+
+            row_id = xxhash.xxh64(
+                f"{kb_id_str}:{slug}".encode("utf-8", "surrogatepass"),
+            ).hexdigest()
+
+            rows.append({
+                "id": row_id,
+                "kb_id": kb_id_str,
+                "doc_id": kb_id_str,  # sentinel; KB-scoped row, real provenance in source_doc_ids
+                "compile_kwd": "artifact_page",
+                "slug_kwd": slug,
+                "title_kwd": title,
+                "page_type_kwd": page.get("page_type") or "concept",
+                "entity_names_kwd": list(page.get("entity_names") or []),
+                "outlinks_kwd": list(page.get("outlinks") or []),
+                "outlinks_int": len(list(page.get("outlinks") or [])),
+                "related_kb_pages_kwd": list(page.get("related_kb_pages") or []),
+                "source_chunk_ids": list(page.get("source_chunk_ids") or []),
+                "source_doc_ids": list(page.get("source_doc_ids") or []),
+                "content_with_weight": content_md,
+                # Summary kept verbatim alongside the rendered body so the
+                # viewer can render it as a distinct (smaller) block above
+                # the main content.
+                "summary_with_weight": summary,
+                "content_ltks": content_ltks,
+                "content_sm_ltks": content_sm_ltks,
+                f"q_{len(vec_list)}_vec": vec_list,
+                "available_int": 1,
+            })
+
+        if not rows:
+            return
+
+        try:
+            await thread_pool_exec(settings.docStoreConn.insert, rows, index, ctx.kb_id)
+        except Exception:
+            logging.exception(
+                "artifact_persist: bulk insert failed for kb=%s (rows=%d)",
+                kb_id_str, len(rows),
+            )
+
+    @staticmethod
+    def _build_artifact_page_graph(
+        pages: List[Dict], kb_id: str,
+    ) -> tuple[Dict, List[Dict], List[Dict]]:
+        """Project the REFINE-emitted page list onto the canvas graph shape
+        AND emit per-entity / per-relation ES rows for downstream retrieval.
+
+        Returns:
+            (graph_blob, entity_rows, relation_rows)
+
+        ``graph_blob`` is the same dict the frontend ``ForceGraph`` adapter
+        consumes — unchanged from the prior contract::
+
+            {
+              "entities":  [{slug, name, aliases, description, type, weight, source_chunk_ids}, ...],
+              "relations": [{"from": <src>, "to": <tgt>}, ...]
+            }
+
+        ``entity_rows`` / ``relation_rows`` are ES-ready docs (one per node /
+        per surviving edge) using the standard artifact envelope. They are
+        BM25-only (no ``q_<dim>_vec``) — entities carry ``content_ltks``
+        derived from ``slug + " " + summary`` so name/summary lookups hit
+        the lexical index.
+
+        Dangling outlinks (a slug not present as a node in this KB) are
+        dropped on both the blob's relation list and the relation_rows.
+        """
+        from rag.nlp import rag_tokenizer
+
+        by_slug: Dict[str, Dict] = {}
+        entity_rows: List[Dict] = []
+        for p in pages or []:
+            slug = (p.get("slug") or "").strip()
+            if not slug:
+                continue
+            outlinks_raw = p.get("outlinks") or []
+            # ``weight`` is the page's outlink count — i.e. how many
+            # other artifact pages this one points at. Drives node size
+            # / importance on the canvas. Computed on the raw outlink
+            # list (before dangling-target filtering) so visual weight
+            # reflects what the writer actually emitted on this page,
+            # not the post-filter graph topology.
+            weight = len(outlinks_raw) if isinstance(outlinks_raw, list) else 0
+
+            # Per-node provenance: union of source chunks REFINE attributed to
+            # this page. Dedup preserves first-seen order so the UI can show
+            # "earliest" evidence first; we cap the list to keep the graph
+            # blob small (full list lives on the artifact_page row).
+            raw_chunk_ids = p.get("source_chunk_ids") or []
+            seen_chunk_ids: dict[str, None] = {}
+            for cid in raw_chunk_ids:
+                if isinstance(cid, str) and cid and cid not in seen_chunk_ids:
+                    seen_chunk_ids[cid] = None
+                    if len(seen_chunk_ids) >= _ARTIFACT_GRAPH_MAX_CHUNK_IDS_PER_NODE:
+                        break
+            capped_chunk_ids = list(seen_chunk_ids.keys())
+
+            page_type = p.get("page_type") or "concept"
+            description = p.get("summary") or ""
+            name = p.get("title") or slug
+            aliases = list(p.get("entity_names") or [])
+
+            by_slug[slug] = {
+                "slug": slug,
+                "name": name,
+                "aliases": aliases,
+                "description": description,
+                "type": page_type,
+                "weight": weight,
+                "source_chunk_ids": capped_chunk_ids,
+            }
+
+            # Per-entity ES row. content_ltks is built from slug + summary
+            # so BM25 hits both the deep-link key and human prose.
+            content_text = (slug + " " + description).strip()
+            entity_payload = {
+                "slug": slug,
+                "name": name,
+                "aliases": aliases,
+                "description": description,
+                "type": page_type,
+                "weight": weight,
+            }
+            entity_rows.append({
+                "id": xxhash.xxh64(
+                    f"artifact_entity:{kb_id}:{slug}".encode("utf-8", "surrogatepass"),
+                ).hexdigest(),
+                "kb_id": kb_id,
+                "doc_id": kb_id,             # KB-scoped sentinel
+                "available_int": 1,
+                "compile_kwd": "artifact_entity",
+                "type_kwd": "artifact_" + page_type,
+                "slug_kwd": slug,
+                "weight_int": int(weight),
+                "source_chunk_ids": capped_chunk_ids,
+                "content_ltks": rag_tokenizer.tokenize(content_text) if content_text else "",
+                "content_with_weight": json.dumps(entity_payload, ensure_ascii=False),
+            })
+
+        relations: List[Dict] = []
+        relation_rows: List[Dict] = []
+        for p in pages or []:
+            src = (p.get("slug") or "").strip()
+            if not src or src not in by_slug:
+                continue
+            for raw_target in (p.get("outlinks") or []):
+                if isinstance(raw_target, str):
+                    tgt = raw_target.strip()
+                elif isinstance(raw_target, dict):
+                    tgt = str(raw_target.get("slug") or "").strip()
+                else:
+                    tgt = ""
+                if not tgt or tgt == src or tgt not in by_slug:
+                    continue
+                relations.append({"from": src, "to": tgt})
+                relation_payload = {"from": src, "to": tgt}
+                relation_rows.append({
+                    "id": xxhash.xxh64(
+                        f"artifact_relation:{kb_id}:{src}:{tgt}".encode("utf-8", "surrogatepass"),
+                    ).hexdigest(),
+                    "kb_id": kb_id,
+                    "doc_id": kb_id,
+                    "available_int": 1,
+                    "compile_kwd": "artifact_relation",
+                    "type_kwd": "artifact_relation",
+                    "from_kwd": src,
+                    "to_kwd": tgt,
+                    "content_with_weight": json.dumps(relation_payload, ensure_ascii=False),
+                })
+
+        graph_blob = {"entities": list(by_slug.values()), "relations": relations}
+        return graph_blob, entity_rows, relation_rows
+
+    async def _persist_artifact_page_graph_to_es(
+        self, ctx: TaskContext, pages: List[Dict],
+    ) -> None:
+        """Materialize and store the canvas graph derived from artifact pages.
+
+        Writes a single non-searchable row with ``compile_kwd="artifact_page_graph"``
+        whose ``content_with_weight`` is the JSON-serialized graph. The row id is
+        deterministic per KB, so re-runs replace cleanly via delete-then-insert.
+
+        ``dataset_api_service.get_artifact_graph`` reads exactly this row.
+        """
+        kb_id_str = str(ctx.kb_id)
+        graph = self._build_artifact_page_graph(pages or [], kb_id_str)
+
+        index = search.index_name(ctx.tenant_id)
+        row_id = xxhash.xxh64(
+            f"artifact_page_graph:{kb_id_str}".encode("utf-8", "surrogatepass"),
+        ).hexdigest()
+        row = {
+            "id": row_id,
+            "kb_id": kb_id_str,
+            "doc_id": kb_id_str,  # sentinel: KB-scoped row, not a real document
+            "compile_kwd": "artifact_page_graph",
+            "source_id": [kb_id_str],
+            "content_with_weight": json.dumps(graph, ensure_ascii=False),
+            "available_int": 0,
+        }
+        try:
+            await thread_pool_exec(
+                settings.docStoreConn.delete,
+                {"compile_kwd": "artifact_page_graph"},
+                index, ctx.kb_id,
+            )
+        except Exception:
+            logging.debug(
+                "artifact_page_graph: prior delete failed; relying on id-upsert",
+            )
+        try:
+            await thread_pool_exec(
+                settings.docStoreConn.insert, [row], index, ctx.kb_id,
+            )
+        except Exception:
+            logging.exception(
+                "artifact_page_graph: insert failed for kb=%s", kb_id_str,
+            )
 
     @classmethod
     def _build_toc(cls, ctx: TaskContext, docs: List[Dict], progress_cb: Callable) -> Optional[Dict]:
